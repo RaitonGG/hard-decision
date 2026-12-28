@@ -375,7 +375,12 @@ def test_no_tool_names_are_checked(repo):
     ("Use uv instead of pip or poetry", ["pip", "poetry"], ["uv"]),
     ("Prefer vitest over jest", ["jest"], ["vitest"]),
     ("never use sudo", ["sudo"], []),
-    ("From now on use pnpm", [], []),            # names nothing it rules out
+    ("From now on use pnpm", [], ["pnpm"]),
+    ("Use just, not make", ["make"], ["just"]),
+    ("Just make it work", [], []),
+    ("Use `foo` instead of `bar`", ["bar"], ["foo"]),   # any program, when it is written as code
+    ("Write more tests, not less", [], []),
+    ("Use composition, not inheritance", [], []),
     ("Never add an ORM", [], []),
     ("Use tabs not spaces", [], []),
     ("Use pip to install, not pip", [], []),     # contradicts itself
@@ -386,16 +391,42 @@ def test_reading_a_decision_gives_the_same_tools_every_time(text, banned, wanted
     assert enforce.read_decision(text) == (banned, wanted)
 
 
+@pytest.mark.parametrize("text,programs", [
+    ("From now on use pnpm", "npm,npx,yarn,bun,bunx"),                  # the other tools that do the same job
+    ("Use pnpm, not npm", "npm,npx,yarn,bun,bunx"),
+    ("Use uv", "pip,pip3,poetry,pipenv,pdm,conda,mamba"),
+    ("Use pytest", "unittest,nose2,nosetests"),
+    ("Use podman", "docker,docker-compose,nerdctl"),
+    ("We use ruff for linting and formatting", "flake8,pylint,black,yapf,autopep8"),
+    ("Prefer vitest over jest", "jest,mocha,ava,jasmine"),
+    ("Use npm for publishing and pnpm for everything else", "yarn,bun,bunx"),   # both are named, so both stay
+    ("npm is banned here", "npm,npx"),
+    ("never use sudo", "sudo"),
+    ("Use PostgreSQL 16", None),
+    ("Never add an ORM", None),
+])
+def test_using_a_tool_rules_out_the_other_tools_for_that_job(text, programs):
+    from hard_decision import enforce
+    rules = enforce.plan(text)
+    assert (rules[0]["pattern"] if rules else None) == programs
+
+
+def test_a_program_on_this_computer_can_be_ruled_out_by_name(monkeypatch):
+    from hard_decision import enforce
+    monkeypatch.setattr(enforce, "_on_path", lambda name: name == "bazel")
+    assert enforce.plan("Use buck2, not bazel")[0]["pattern"] == "bazel"
+    assert enforce.plan("Use buck2, not pants") == []
+
+
 def test_approving_a_decision_about_tools_makes_rules_that_are_checked(repo, capsys):
     root, dbp = repo
     assert denied(root, "Bash", command="npm install") is None
     did, out = decide(dbp, "Use pnpm, not npm", capsys)
-    assert "Now checked by code" in out and "npm, npx cannot be run" in out
+    assert "Now checked by code" in out and "npm, npx, yarn, bun, bunx cannot be run" in out
     reason = denied(root, "Bash", command="cd web && npm install left-pad")
     assert "use pnpm instead" in reason and f"approved decision #{did}" in reason and "Use pnpm, not npm" in reason
     assert denied(root, "Bash", command="pnpm install left-pad") is None
-    assert denied(root, "Write", file_path=str(root / "package-lock.json"), content="{}")   # npm's lock file
-    assert denied(root, "Write", file_path=str(root / "pnpm-lock.yaml"), content="") is None
+    assert "use pnpm instead" in denied(root, "Bash", command="yarn add left-pad")   # not named, but the same job
     # However npm got run, the lock file it leaves behind stops the agent from finishing.
     (root / "package-lock.json").write_text("{}")
     r = hook(root, "", {}, event="Stop")
@@ -411,7 +442,7 @@ def test_approving_twice_or_enforcing_again_adds_nothing(repo, capsys):
     con = connect(dbp)
     n = con.execute("SELECT count(*) FROM rules").fetchone()[0]
     con.close()
-    assert n == 3
+    assert n == 2
     cli.main(["--db", dbp, "rule", "enforce"])
     cli.main(["--db", dbp, "rule", "enforce", str(did)])
     con = connect(dbp)
@@ -425,9 +456,10 @@ def test_a_lock_file_that_already_exists_is_not_made_a_failing_check(repo, capsy
     (root / "package-lock.json").write_text("{}")
     decide(dbp, "Use pnpm, not npm", capsys)
     con = connect(dbp)
-    kinds = [r[0] for r in con.execute("SELECT kind FROM rules ORDER BY id")]
+    rules = [tuple(r) for r in con.execute("SELECT kind, pattern FROM rules ORDER BY id")]
     con.close()
-    assert kinds == ["no-tool", "no-edit"]
+    assert [k for k, _ in rules] == ["no-tool", "must-pass"] and "package-lock.json" not in rules[1][1]
+    assert "yarn.lock" in rules[1][1]
 
 
 def test_other_decisions_and_no_rules_make_no_rules(repo, capsys):

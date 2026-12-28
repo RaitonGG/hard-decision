@@ -265,13 +265,16 @@ hard-decision rule log
 
 `--decision` links a rule to an approved decision, and the agent sees that decision when the rule stops it. Only a person can add, switch off or remove rules: the same hook refuses those commands, and edits to the hook settings and the ledger, when an agent tries them.
 
-**Decisions that become rules.** When you approve a decision that rules out a program by name, Hard Decision adds the rules that enforce it. Approving "Use pnpm, not npm" adds three:
+**Decisions that become rules.** When you approve a decision to use a tool, Hard Decision adds rules so that tool is used and not another one for the same job. Approving "Use pnpm" adds two:
 
-- `no-tool npm,npx`, so the agent cannot run them;
-- `no-edit package-lock.json`, so it cannot write npm's lock file by hand;
-- `must-pass 'test ! -e package-lock.json'`, so if npm ran in a way the first rule could not see, the lock file it left stops the agent from finishing. This one is left out when the file already exists.
+- `no-tool npm,npx,yarn,bun,bunx`, so the agent cannot run another package manager;
+- `must-pass 'test ! -e package-lock.json && test ! -e yarn.lock && ...'`, so if one of them ran in a way the first rule could not see, the lock file it left stops the agent from finishing. Lock files that already exist are left out.
 
-The sentence is read by fixed patterns and a fixed list of tools (package managers, test runners, linters, `sudo`, `docker` and others), not by a model: the same sentence always gives the same rules. It needs a tool it rules out, as in "not npm", "instead of pip", "never use sudo" or "prefer vitest over jest". "From now on use pnpm" rules nothing out, so it stays text; add `rule add no-tool npm,npx` yourself. `hard-decision rule enforce` does the same for decisions approved earlier, `approve --no-rules` skips it, and `rule rm` removes a rule you do not want.
+It works for any tool in a built-in list of groups that do the same job: package managers for JavaScript and Python, test runners, linters, formatters, type checkers, bundlers, container tools, task runners and others. "Use pytest" rules out `unittest`, "Use podman" rules out `docker`. A tool the decision names without ruling it out stays allowed: "Use npm for publishing and pnpm for everything else" keeps both.
+
+A decision can also rule tools out by name ("not npm", "instead of pip", "never use sudo", "prefer vitest over jest"). That works for the built-in tools, for any program installed on your computer, and for any name written as code: "Use `buck2` instead of `bazel`".
+
+The sentence is read by fixed patterns and fixed lists, not by a model: the same sentence always gives the same rules. A tool that is in no group and rules nothing out ("Use Tailwind") stays text, because there is no way to know what it replaces; add `rule add no-tool NAME` for those. `hard-decision rule enforce` does the same for decisions approved earlier, `approve --no-rules` skips it, and `rule rm` removes a rule you do not want.
 
 **The vault** holds values the agent may use but not read.
 

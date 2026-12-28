@@ -449,5 +449,5 @@ def test_approving_in_the_web_interface_also_makes_the_rules(server):
     c.get("/p/shop/new")
     c.post("/p/shop/new", {"text": "Use pnpm, not npm", "source": "t"})
     _, text, _ = c.post("/d/1/approve")
-    assert "now also checked by code" in text and "npm, npx cannot be run" in text
-    assert [r.kind for r in guard.project_rules(app.db, 1)] == ["no-tool", "no-edit", "must-pass"]
+    assert "now also checked by code" in text and "npm, npx, yarn, bun, bunx cannot be run" in text
+    assert [r.kind for r in guard.project_rules(app.db, 1)] == ["no-tool", "must-pass"]
