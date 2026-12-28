@@ -294,3 +294,184 @@ def test_database_from_before_rules_gains_the_table(tmp_path):
     con = connect(path)
     assert con.execute("SELECT count(*) FROM rules").fetchone()[0] == 0
     con.close()
+
+
+# ---------------------------------------------------------------- no-tool, and decisions that become rules
+
+def decide(dbp, text, capsys):
+    """Add and approve a decision as a person would; return what `approve` printed."""
+    cli.main(["--db", dbp, "add", text, "--source", "test"])
+    con = connect(dbp)
+    did = con.execute("SELECT max(id) FROM decisions").fetchone()[0]
+    con.close()
+    capsys.readouterr()
+    cli.main(["--db", dbp, "approve", str(did)])
+    return did, capsys.readouterr().out
+
+
+@pytest.mark.parametrize("cmd", [
+    "npm install", "cd web && npm ci", "sudo -u ci npm i", "FOO=1 /usr/local/bin/npm run build", "NPM install",
+    "bash -lc 'cd web; n\"\"pm i'", "echo \"$(npm root)\"", "echo `npm root -g`", "git ls-files | xargs -n 1 npx prettier",
+    "timeout 30 npm test", "for d in a b; do npm i --prefix $d; done", "if ! npm test; then exit 1; fi",
+    "env -u CI npm t", "corepack npm i", "eval \"npm i\"", "true\nnpm i", "find . -name package.json -execdir npm i \\;",
+    "npx create-vite app", "\\npm i", "pnpm exec npx tsc"])
+def test_no_tool_refuses_the_program_however_the_command_is_written(repo, cmd):
+    root, dbp = repo
+    rule(dbp, "no-tool", "npm, npx", "--why", "use pnpm instead")
+    reason = denied(root, "Bash", command=cmd)
+    assert reason and "use pnpm instead" in reason
+
+
+@pytest.mark.parametrize("cmd", [
+    "pnpm install", "pnpm run build", "echo npm", "cat npm-debug.log", "grep -rn npm README.md", "ls node_modules/npm",
+    "git commit -m 'stop using npm'", "git commit -m \"fix\nnpm install fails\"", "echo done > npm.txt",
+    "pnpm add npm-run-all"])
+def test_no_tool_leaves_commands_that_only_mention_the_name(repo, cmd):
+    root, dbp = repo
+    rule(dbp, "no-tool", "npm,npx")
+    assert denied(root, "Bash", command=cmd) is None
+
+
+def test_no_tool_reads_the_shell_scripts_a_command_runs(repo):
+    root, dbp = repo
+    rule(dbp, "no-tool", "npm")
+    rule(dbp, "no-command", r"git push.*--force")
+    (root / "scripts").mkdir()
+    (root / "scripts" / "build.sh").write_text("#!/bin/sh\n# npm is only named in this comment\nset -e\n. ./scripts/deps.sh\n")
+    (root / "scripts" / "deps.sh").write_text("cd web && npm ci\n")
+    (root / "scripts" / "ok.sh").write_text("#!/bin/sh\npnpm install\n")
+    (root / "scripts" / "push.sh").write_text("git push --force origin main\n")
+    (root / "tool.py").write_text("#!/usr/bin/env python3\nnpm = 1\n")
+    assert "inside deps.sh" in denied(root, "Bash", command="sh scripts/build.sh")
+    assert "inside deps.sh" in denied(root, "Bash", command="./scripts/build.sh --fast")
+    assert denied(root, "Bash", command="bash scripts/ok.sh") is None
+    assert denied(root, "Bash", command="./tool.py") is None                     # not a shell script
+    assert denied(root, "Bash", command="cat scripts/deps.sh") is None            # reading it is not running it
+    assert "push.sh" in denied(root, "Bash", command="sh scripts/push.sh")        # no-command rules look there too
+
+
+def test_runners_are_followed_to_the_tool_they_start(repo):
+    root, dbp = repo
+    rule(dbp, "no-tool", "jest,pip")
+    for cmd in ("npx jest", "pnpm exec jest --watch", "pnpm jest", "yarn dlx jest", "uv run jest", "python3 -m pip install x"):
+        assert denied(root, "Bash", command=cmd), cmd
+    for cmd in ("pnpm vitest", "uv pip install x", "pnpm install"):
+        assert denied(root, "Bash", command=cmd) is None, cmd
+
+
+def test_no_tool_names_are_checked(repo):
+    _, dbp = repo
+    with pytest.raises(SystemExit):
+        rule(dbp, "no-tool", "npm;rm -rf")
+
+
+@pytest.mark.parametrize("text,banned,wanted", [
+    ("Use pnpm, not npm", ["npm"], ["pnpm"]),
+    ("use PNPM and not NPM", ["npm"], ["pnpm"]),
+    ("Don't use npm or yarn; use pnpm.", ["npm", "yarn"], ["pnpm"]),
+    ("Use `pnpm` rather than `npm`/`yarn`", ["npm", "yarn"], ["pnpm"]),
+    ("Replace npm with pnpm", ["npm"], ["pnpm"]),
+    ("npm is banned here", ["npm"], []),
+    ("Use uv instead of pip or poetry", ["pip", "poetry"], ["uv"]),
+    ("Prefer vitest over jest", ["jest"], ["vitest"]),
+    ("never use sudo", ["sudo"], []),
+    ("From now on use pnpm", [], []),            # names nothing it rules out
+    ("Never add an ORM", [], []),
+    ("Use tabs not spaces", [], []),
+    ("Use pip to install, not pip", [], []),     # contradicts itself
+])
+def test_reading_a_decision_gives_the_same_tools_every_time(text, banned, wanted):
+    from hard_decision import enforce
+    assert enforce.read_decision(text) == (banned, wanted)
+    assert enforce.read_decision(text) == (banned, wanted)
+
+
+def test_approving_a_decision_about_tools_makes_rules_that_are_checked(repo, capsys):
+    root, dbp = repo
+    assert denied(root, "Bash", command="npm install") is None
+    did, out = decide(dbp, "Use pnpm, not npm", capsys)
+    assert "Now checked by code" in out and "npm, npx cannot be run" in out
+    reason = denied(root, "Bash", command="cd web && npm install left-pad")
+    assert "use pnpm instead" in reason and f"approved decision #{did}" in reason and "Use pnpm, not npm" in reason
+    assert denied(root, "Bash", command="pnpm install left-pad") is None
+    assert denied(root, "Write", file_path=str(root / "package-lock.json"), content="{}")   # npm's lock file
+    assert denied(root, "Write", file_path=str(root / "pnpm-lock.yaml"), content="") is None
+    # However npm got run, the lock file it leaves behind stops the agent from finishing.
+    (root / "package-lock.json").write_text("{}")
+    r = hook(root, "", {}, event="Stop")
+    assert r["decision"] == "block" and "package-lock.json" in r["reason"]
+    (root / "package-lock.json").unlink()
+    assert hook(root, "", {}, event="Stop") is None
+    assert "use pnpm instead" in guard.context_note(str(root))
+
+
+def test_approving_twice_or_enforcing_again_adds_nothing(repo, capsys):
+    root, dbp = repo
+    did, _ = decide(dbp, "Use pnpm, not npm", capsys)
+    con = connect(dbp)
+    n = con.execute("SELECT count(*) FROM rules").fetchone()[0]
+    con.close()
+    assert n == 3
+    cli.main(["--db", dbp, "rule", "enforce"])
+    cli.main(["--db", dbp, "rule", "enforce", str(did)])
+    con = connect(dbp)
+    assert con.execute("SELECT count(*) FROM rules").fetchone()[0] == n
+    con.close()
+    assert "Nothing to add" in capsys.readouterr().out
+
+
+def test_a_lock_file_that_already_exists_is_not_made_a_failing_check(repo, capsys):
+    root, dbp = repo
+    (root / "package-lock.json").write_text("{}")
+    decide(dbp, "Use pnpm, not npm", capsys)
+    con = connect(dbp)
+    kinds = [r[0] for r in con.execute("SELECT kind FROM rules ORDER BY id")]
+    con.close()
+    assert kinds == ["no-tool", "no-edit"]
+
+
+def test_other_decisions_and_no_rules_make_no_rules(repo, capsys):
+    root, dbp = repo
+    _, out = decide(dbp, "Never add an ORM", capsys)
+    assert "checked by code" not in out
+    cli.main(["--db", dbp, "add", "Use uv, not pip", "--source", "test"])
+    cli.main(["--db", dbp, "approve", "2", "--no-rules"])
+    assert denied(root, "Bash", command="pip install x") is None
+    capsys.readouterr()
+    cli.main(["--db", dbp, "rule", "list"])
+    assert "could be checked by code" in capsys.readouterr().out
+    cli.main(["--db", dbp, "rule", "enforce"])
+    assert "Added rule #1 for decision #2" in capsys.readouterr().out
+    assert denied(root, "Bash", command="python3 -m pip install x")
+
+
+def test_an_agent_cannot_run_enforce_or_hide_rule_changes_in_a_script(repo, monkeypatch):
+    root, dbp = repo
+    assert "person only" in denied(root, "Bash", command="hard-decision rule enforce")
+    (root / "fix.sh").write_text("hard-decision rule off 1\n")
+    assert "person only" in denied(root, "Bash", command="sh fix.sh")
+    monkeypatch.setenv("CLAUDECODE", "1")
+    with pytest.raises(SystemExit):
+        cli.main(["--db", dbp, "rule", "enforce"])
+
+
+def test_database_with_the_old_kind_check_accepts_the_new_kind(tmp_path):
+    import sqlite3
+    path = tmp_path / "v5.sqlite3"
+    con = connect(path)
+    con.executescript("""DROP TABLE rules;
+        CREATE TABLE rules (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          kind TEXT NOT NULL CHECK (kind IN ('no-command','no-read','no-edit','must-pass')), pattern TEXT NOT NULL,
+          reason TEXT NOT NULL DEFAULT '', decision_id INTEGER REFERENCES decisions(id) ON DELETE SET NULL,
+          enabled INTEGER NOT NULL DEFAULT 1, created_by INTEGER, created_at INTEGER NOT NULL);
+        INSERT INTO orgs(id,name,slug,created_at) VALUES (1,'o','o',1);
+        INSERT INTO projects(id,org_id,name,slug,created_at) VALUES (1,1,'p','p',1);
+        INSERT INTO rules(project_id,kind,pattern,created_at) VALUES (1,'no-edit','migrations/**',1);
+        PRAGMA user_version=5;""")
+    with pytest.raises(sqlite3.IntegrityError):
+        con.execute("INSERT INTO rules(project_id,kind,pattern,created_at) VALUES (1,'no-tool','npm',1)")
+    con.close()
+    con = connect(path)
+    con.execute("INSERT INTO rules(project_id,kind,pattern,created_at) VALUES (1,'no-tool','npm',1)")
+    assert [r[0] for r in con.execute("SELECT kind FROM rules ORDER BY id")] == ["no-edit", "no-tool"]
+    con.close()

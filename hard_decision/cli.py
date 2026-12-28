@@ -90,6 +90,11 @@ def cmd_review(args):
     db = _open(args); a = _actor(db, args)
     core.review_decision(db, a, args.id, args.command == "approve", note=args.note or "")
     print("Done.")
+    if args.command == "approve" and not args.no_rules:
+        from . import enforce, guard
+        found = integrations.find_link(os.getcwd())
+        for r in enforce.after_approval(db, a, args.id, os.path.realpath(found[0]) if found else None):
+            print(f"Now checked by code, rule #{r.id}: {guard.describe(r)}")
 
 
 def cmd_edit(args):
@@ -256,7 +261,7 @@ def _vault_root() -> str:
 
 
 def cmd_rule(args):
-    from . import guard
+    from . import enforce, guard
     if args.action == "log":
         runs = guard.recent_blocks(args.n)
         print("Recent refusals:" if runs else "Nothing has been refused yet.")
@@ -283,8 +288,22 @@ def cmd_rule(args):
             print(f"  #{r.id} [{r.kind}]{'' if r.enabled else ' (off)'} {r.pattern}"
                   + (f"  - {r.reason}" if r.reason else "") + (f"  (decision #{r.decision_id})" if r.decision_id else ""))
         print("Always on: .env files and the vault cannot be read; hook settings and the ledger cannot be changed.")
+        loose = enforce.unenforced(db, p["id"])
+        if loose:
+            print(f"{len(loose)} approved decision(s) could be checked by code and are not yet "
+                  f"({', '.join('#' + str(d['id']) for d in loose[:10])}). Run: hard-decision rule enforce")
         return
     _person_only("Changing rules")
+    if args.action == "enforce":
+        root = _vault_root()
+        ids = [args.id] if args.id else [d["id"] for d in enforce.unenforced(db, p["id"])]
+        added = [r for did in ids for r in enforce.enforce_decision(db, a, p, did, root)]
+        for r in added:
+            print(f"Added rule #{r.id} for decision #{r.decision_id}: {guard.describe(r)}")
+        if not added:
+            print("Nothing to add. A decision becomes a rule when it rules out a program by name, like "
+                  "\"Use pnpm, not npm\". For anything else: hard-decision rule add no-tool NAME")
+        return
     if args.action == "add":
         rid = guard.add_rule(db, a, p, args.kind, args.pattern, reason=args.why or "", decision_id=args.decision)
         print(f"Added rule #{rid}: {guard.describe(guard.Rule(rid, args.kind, args.pattern, args.why or ''))}")
@@ -623,7 +642,10 @@ def build_parser(default_db: str) -> argparse.ArgumentParser:
     s.set_defaults(fn=lambda a: (setattr(a, "status", None), setattr(a, "archived", False), setattr(a, "legacy_format", False), cmd_list(a)))
     s = sub.add_parser("show"); s.add_argument("id", type=int); s.set_defaults(fn=cmd_show)
     for name in ("approve", "reject"):
-        s = sub.add_parser(name); s.add_argument("id", type=int); s.add_argument("--note"); s.set_defaults(fn=cmd_review)
+        s = sub.add_parser(name); s.add_argument("id", type=int); s.add_argument("--note")
+        s.add_argument("--no-rules", action="store_true", help=argparse.SUPPRESS if name == "reject" else
+                       "do not turn the decision into rules that code checks")
+        s.set_defaults(fn=cmd_review)
     s = sub.add_parser("edit", help="edit; returns the decision to pending review"); s.add_argument("id", type=int)
     s.add_argument("decision"); s.add_argument("--source"); s.add_argument("--rationale"); s.set_defaults(fn=cmd_edit)
     s = sub.add_parser("delete", help="permanently delete a decision and its history"); s.add_argument("id", type=int); s.set_defaults(fn=cmd_delete)
@@ -674,12 +696,14 @@ def build_parser(default_db: str) -> argparse.ArgumentParser:
     s.set_defaults(fn=cmd_skills)
     s = sub.add_parser("rule", help="rules that code checks before the agent acts (it cannot ignore them)")
     rs = s.add_subparsers(dest="action", required=True)
-    r = rs.add_parser("add", help="add a rule"); r.add_argument("kind", choices=["no-command", "no-read", "no-edit", "must-pass"])
-    r.add_argument("pattern", help="no-command: a regular expression; no-read/no-edit: a file pattern like secrets/** ; "
+    r = rs.add_parser("add", help="add a rule"); r.add_argument("kind", choices=["no-command", "no-tool", "no-read", "no-edit", "must-pass"])
+    r.add_argument("pattern", help="no-command: a regular expression; no-tool: program names like npm,npx ; no-read/no-edit: a file pattern like secrets/** ; "
                                    "must-pass: a command like 'pytest -q'")
     r.add_argument("--why", help="shown to the agent when the rule stops it")
     r.add_argument("--decision", type=int, help="the approved decision this rule enforces")
     rs.add_parser("list", help="show the project's rules")
+    r = rs.add_parser("enforce", help="turn approved decisions like \"use pnpm, not npm\" into rules")
+    r.add_argument("id", type=int, nargs="?", help="one decision; without it, every approved decision that can be")
     for name in ("on", "off", "rm"):
         r = rs.add_parser(name); r.add_argument("id", type=int)
     r = rs.add_parser("test", help="say whether a command (or, with --file, a file) would be refused here")

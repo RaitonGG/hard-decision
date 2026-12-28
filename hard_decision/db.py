@@ -7,7 +7,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -212,7 +212,7 @@ RULE_TABLES = """
 CREATE TABLE IF NOT EXISTS rules (
   id INTEGER PRIMARY KEY,
   project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-  kind TEXT NOT NULL CHECK (kind IN ('no-command','no-read','no-edit','must-pass')),
+  kind TEXT NOT NULL,
   pattern TEXT NOT NULL,
   reason TEXT NOT NULL DEFAULT '',
   decision_id INTEGER REFERENCES decisions(id) ON DELETE SET NULL,
@@ -282,6 +282,13 @@ def migrate_db(db: sqlite3.Connection, path: str, legacy_project: str | None = N
         if 0 < version < 5:
             for stmt in _split(RULE_TABLES):
                 db.execute(stmt)
+        if version == 5:
+            # v6: the kind of a rule is checked in code, so a new kind needs no new table.
+            db.execute("ALTER TABLE rules RENAME TO rules_v5")
+            for stmt in _split(RULE_TABLES):
+                db.execute(stmt)
+            db.execute("INSERT INTO rules SELECT * FROM rules_v5")
+            db.execute("DROP TABLE rules_v5")
         db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         db.execute("COMMIT")
     except Exception:

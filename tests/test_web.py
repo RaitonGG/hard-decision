@@ -439,3 +439,15 @@ def test_one_search_covers_every_state(server):
     text = c.get("/p/shop?q=Billing")[1]
     assert "3 results for" in text and all(w in text for w in ("alpha", "beta", "gamma"))
     assert "No decisions match your search." in c.get("/p/shop?q=zebra")[1]
+
+
+def test_approving_in_the_web_interface_also_makes_the_rules(server):
+    from hard_decision import guard
+    url, app = server(edition="selfhost")
+    c = setup_admin(url, app)
+    c.post("/projects/new", {"name": "Shop"})
+    c.get("/p/shop/new")
+    c.post("/p/shop/new", {"text": "Use pnpm, not npm", "source": "t"})
+    _, text, _ = c.post("/d/1/approve")
+    assert "now also checked by code" in text and "npm, npx cannot be run" in text
+    assert [r.kind for r in guard.project_rules(app.db, 1)] == ["no-tool", "no-edit", "must-pass"]

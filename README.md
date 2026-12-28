@@ -246,6 +246,7 @@ Approved decisions are text: the agent reads them and may still ignore them. A *
 
 ```bash
 hard-decision rule add no-command 'git push.*--force' --why "History on main is never rewritten"
+hard-decision rule add no-tool npm,npx --why "use pnpm instead"
 hard-decision rule add no-edit 'migrations/*.sql' --decision 12
 hard-decision rule add no-read 'keys'
 hard-decision rule add must-pass 'pytest -q'
@@ -257,11 +258,20 @@ hard-decision rule log
 | Kind | What is checked |
 |---|---|
 | `no-command` | A shell command that matches the regular expression is refused. |
+| `no-tool` | A shell command that runs one of the named programs is refused. The command is read the way a shell reads it, so `cd web && sudo npm i`, `bash -c 'npm ci'`, `$(npm root)` and a shell script that calls `npm` are all refused, and `echo npm` or `cat npm-debug.log` are not. |
 | `no-read` | Files matching the pattern cannot be read or changed. |
 | `no-edit` | Files matching the pattern can be read but not changed. |
 | `must-pass` | The agent cannot finish its turn while the command fails. After three failed attempts in a row it may stop, and you are told the check still fails. The command is skipped when nothing in the git working tree changed since it last passed. |
 
 `--decision` links a rule to an approved decision, and the agent sees that decision when the rule stops it. Only a person can add, switch off or remove rules: the same hook refuses those commands, and edits to the hook settings and the ledger, when an agent tries them.
+
+**Decisions that become rules.** When you approve a decision that rules out a program by name, Hard Decision adds the rules that enforce it. Approving "Use pnpm, not npm" adds three:
+
+- `no-tool npm,npx`, so the agent cannot run them;
+- `no-edit package-lock.json`, so it cannot write npm's lock file by hand;
+- `must-pass 'test ! -e package-lock.json'`, so if npm ran in a way the first rule could not see, the lock file it left stops the agent from finishing. This one is left out when the file already exists.
+
+The sentence is read by fixed patterns and a fixed list of tools (package managers, test runners, linters, `sudo`, `docker` and others), not by a model: the same sentence always gives the same rules. It needs a tool it rules out, as in "not npm", "instead of pip", "never use sudo" or "prefer vitest over jest". "From now on use pnpm" rules nothing out, so it stays text; add `rule add no-tool npm,npx` yourself. `hard-decision rule enforce` does the same for decisions approved earlier, `approve --no-rules` skips it, and `rule rm` removes a rule you do not want.
 
 **The vault** holds values the agent may use but not read.
 
@@ -278,6 +288,7 @@ hard-decision vault run -- npm test         # the agent runs this
 
 - File tools name the file they touch, so those checks are exact. Shell commands are checked by reading the command text. A command that builds a file name while it runs, or changes files without naming them (`git checkout .`), is not caught. On Claude Code, `setup` also adds `permissions.deny` rules for `.env` files as a second layer; turning on its sandbox adds a third.
 - A command run through `vault run` holds the real values. One written to disguise a value (reversed, or one character per line) gets past the output filter. The vault file is readable by your user account and is not encrypted. To stop a determined agent, run it under a separate account or in a sandbox.
+- `no-tool` sees programs started by the shell. A program started from inside another language (a Python script that calls `npm`), through a variable (`$PM install`), or from a `package.json` script or a Makefile is not seen. For package managers the lock-file check above catches the result.
 - Rules live in local ledgers. A folder linked to a team server gets the always-on protections and the vault, not project rules.
 - If the rules cannot be loaded, tool calls are refused rather than let through. Codex describes its tool hooks as a guardrail, not a complete boundary.
 

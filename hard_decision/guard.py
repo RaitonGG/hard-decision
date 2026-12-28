@@ -2,9 +2,10 @@
 
 Both Claude Code and Codex document a PreToolUse hook that can refuse a tool call and a Stop hook that can
 refuse to let the agent finish (https://code.claude.com/docs/en/hooks, https://developers.openai.com/codex/hooks).
-`hard-decision guard <agent>` is that hook. A project's rules are one of four kinds:
+`hard-decision guard <agent>` is that hook. A project's rules are one of five kinds:
 
   no-command  a regular expression; a shell command that matches is refused
+  no-tool     program names; a shell command that runs one of them is refused ("use pnpm, not npm")
   no-read     a file pattern; the agent may not read or change those files
   no-edit     a file pattern; the agent may read those files but not change them
   must-pass   a shell command; the agent may not finish its turn while it fails (tests, a linter)
@@ -17,6 +18,9 @@ How firm each check is:
 - Shell commands are checked by reading the command text: the files it names, after expanding ~ and wildcards.
   A command that builds a file name at run time, or changes files without naming them (`git checkout .`), is
   not caught. Claude Code's own `permissions.deny` and sandbox settings are a second layer for that.
+- no-tool reads the command the way a shell does: each program it starts, through `sudo`, `env`, `sh -c`,
+  `$(...)`, pipes and the shell scripts it runs. A program started from inside another language (a Python
+  script that calls it) is not seen; a must-pass rule on the result (a lock file that must not exist) is.
 - If the rules cannot be loaded, tool calls are refused rather than let through.
 """
 from __future__ import annotations
@@ -37,9 +41,10 @@ from pathlib import Path
 from . import core, integrations, vault
 from .db import connect, now
 
-KINDS = ("no-command", "no-read", "no-edit", "must-pass")
+KINDS = ("no-command", "no-tool", "no-read", "no-edit", "must-pass")
 KIND_HELP = {
     "no-command": "shell commands matching this regular expression are refused",
+    "no-tool": "these programs cannot be run",
     "no-read": "these files cannot be read or changed",
     "no-edit": "these files cannot be changed",
     "must-pass": "this command must succeed before the agent may finish",
@@ -51,7 +56,7 @@ AGENT_ENV = ("CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "AI_AGENT", "CODEX_SANDB
 
 # The commands only a person may run. An agent that could switch a rule off would not be bound by it.
 _PROGRAM = r"(?:hard[-_]decision|decision[-_]ledger|ledger\.py)"
-MANAGE_RX = _PROGRAM + r"\b[^\n]*?\b(?:rule\s+(?:add|rm|remove|delete|on|off)|vault\s+(?:show|set|rm|remove|delete)|uninstall)\b"
+MANAGE_RX = _PROGRAM + r"\b[^\n]*?\b(?:rule\s+(?:add|rm|remove|delete|on|off|enforce)|vault\s+(?:show|set|rm|remove|delete)|uninstall)\b"
 
 SHELL_TOOLS = {"bash", "shell", "exec_command", "local_shell", "powershell", "monitor", "unified_exec"}
 READ_TOOLS = {"read", "grep", "notebookread"}
@@ -102,6 +107,11 @@ def add_rule(db, actor: core.Actor, project, kind: str, pattern: str, *, reason:
             re.compile(pattern)
         except re.error as e:
             raise core.Invalid(f"Not a valid regular expression: {e}.") from None
+    if kind == "no-tool":
+        names = tool_names(pattern)
+        if not names or not all(re.fullmatch(r"[a-z0-9][a-z0-9._+\-]*", n) for n in names):
+            raise core.Invalid("A no-tool rule names programs, separated by commas: npm,npx")
+        pattern = ",".join(names)
     if decision_id is not None and not db.execute("SELECT 1 FROM decisions WHERE id=? AND project_id=?",
                                                   (decision_id, project["id"])).fetchone():
         raise core.NotFound(f"Decision {decision_id} is not in this project.")
@@ -329,9 +339,185 @@ def shell_read_only(command: str) -> bool:
     return True
 
 
+# ---------------------------------------------------------------- which programs a command runs
+
+_ASSIGN = re.compile(r"[A-Za-z_]\w*\+?=.*", re.S)
+_KEYWORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "for", "case", "esac", "!", "{", "}",
+             "function", "coproc"}
+# Programs that run another program, with the one-letter options of theirs that take a value.
+_WRAPPERS = {"sudo": "ughpCDRTU", "doas": "uC", "env": "uCS", "nice": "n", "ionice": "cnp", "timeout": "sk",
+             "xargs": "IiLlnPsEed", "stdbuf": "ioe", "exec": "a", "watch": "n", "caffeinate": "tw", "command": "",
+             "builtin": "", "nohup": "", "time": "", "corepack": "", "setsid": "", "unbuffer": "", "chronic": ""}
+_SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
+# Programs that run a tool from the project: None runs its first argument, a tuple only after one of those words,
+# and a tuple that ends in None also when the first argument is the tool itself (`pnpm jest`).
+_RUNNERS = {"npx": None, "pnpx": None, "bunx": None, "uvx": None, "npm": ("exec", "x"), "pnpm": ("exec", "dlx", None),
+            "yarn": ("exec", "dlx", None), "bun": ("x", None), "uv": ("run",), "poetry": ("run",), "pipenv": ("run",)}
+MAX_SCRIPT = 200_000        # bytes of a shell script that are read when a command runs it
+
+
+def tool_names(pattern: str) -> list[str]:
+    return list(dict.fromkeys(n.lower() for n in re.split(r"[\s,]+", pattern.strip()) if n))
+
+
+def _segments(command: str) -> list[list[str]]:
+    """The simple commands in a command line: split at ; | & ( ) and line ends, with redirections left out."""
+    text = command.replace("\\\n", " ").replace("`", "\0")
+    try:
+        lex = shlex.shlex(text, posix=True, punctuation_chars="();<>|&\n\0")
+        lex.whitespace, lex.whitespace_split, lex.commenters = " \t\r", True, ""
+        tokens = list(lex)
+    except ValueError:  # unbalanced quotes: read it without them
+        tokens = re.findall(r"[();<>|&\n\0]+|[^\s();<>|&\0]+", re.sub(r"[\"']", "", text))
+    out, cur, skip = [], [], False
+    for t in tokens:
+        if all(c in "();<>|&\n\0" for c in t):
+            if ("<" in t or ">" in t) and "(" not in t:
+                skip = True          # the next word is the file of a redirection
+                continue
+            if cur:
+                out.append(cur)
+            cur, skip = [], False
+        elif skip:
+            skip = False
+        elif re.fullmatch(r"\d+", t) and not cur:
+            continue                 # 2> at the start of a command
+        else:
+            cur.append(t)
+    if cur:
+        out.append(cur)
+    return out
+
+
+def _invocations(command: str, depth: int = 0):
+    """(program, arguments) for each program the command starts, following wrappers, `sh -c` and `$(...)`."""
+    if depth > 4 or len(command) > 100_000:
+        return
+    for words in _segments(command):
+        for w in words:
+            if "$(" in w:
+                for piece in w.split("$(")[1:]:
+                    yield from _invocations(piece, depth + 1)
+            if "\0" in w:           # `...` inside double quotes
+                for piece in w.split("\0")[1::2]:
+                    yield from _invocations(piece, depth + 1)
+        yield from _segment(words, depth)
+
+
+def _segment(words: list[str], depth: int):
+    i = 0
+    while i < len(words) and (_ASSIGN.fullmatch(words[i]) or words[i] in _KEYWORDS):
+        i += 1
+    if i >= len(words):
+        return
+    prog, rest = os.path.basename(words[i]).lower(), words[i + 1:]
+    yield prog, words[i], rest
+    if prog in _WRAPPERS:
+        j, takes = 0, _WRAPPERS[prog]
+        while j < len(rest):
+            w = rest[j]
+            if w == "--":
+                j += 1
+                break
+            if w.startswith("-") and len(w) > 1:
+                j += 2 if len(w) == 2 and w[1] in takes else 1
+            elif _ASSIGN.fullmatch(w):
+                j += 1
+            else:
+                break
+        if prog == "timeout":
+            j += 1               # the duration
+        yield from _segment(rest[j:], depth)
+    elif prog in _RUNNERS:
+        args = [w for w in rest if not w.startswith("-")]
+        subs = _RUNNERS[prog]
+        if args and subs and args[0] in subs:
+            args = args[1:]
+        elif subs and None not in subs:
+            args = []
+        if args:
+            yield from _segment(rest[rest.index(args[0]):], depth)
+    elif prog in _SHELLS:
+        for j, w in enumerate(rest):
+            if re.fullmatch(r"-[a-zA-Z]*c", w) and j + 1 < len(rest):
+                yield from _invocations(rest[j + 1], depth + 1)
+                break
+    elif prog == "eval":
+        yield from _invocations(" ".join(rest), depth + 1)
+    elif prog == "find":
+        for j, w in enumerate(rest):
+            if w in ("-exec", "-execdir", "-ok", "-okdir"):
+                yield from _segment(rest[j + 1:], depth)
+    elif re.fullmatch(r"python[\d.]*|py|pypy[\d.]*", prog):
+        for j, w in enumerate(rest):
+            if w == "-m" and j + 1 < len(rest):
+                yield os.path.basename(rest[j + 1]).lower(), rest[j + 1], rest[j + 2:]
+                break
+            if not w.startswith("-"):
+                break
+
+
+def command_programs(command: str) -> list[str]:
+    """The names of the programs a shell command starts, in order: `cd web && sudo npm i` gives cd, sudo, npm."""
+    return list(dict.fromkeys(p for p, _, _ in _invocations(command)))
+
+
+def _script_file(prog: str, word: str, rest: list[str], cwd: str) -> str | None:
+    if prog in _SHELLS or prog in ("source", "."):
+        if any(re.fullmatch(r"-[a-zA-Z]*c", w) for w in rest):
+            return None
+        name = next((w for w in rest if not w.startswith("-")), None)
+        by_shell = True
+    else:
+        name, by_shell = (word if "/" in word else None), False
+    if not name:
+        return None
+    path = os.path.expanduser(name)
+    path = path if os.path.isabs(path) else os.path.join(cwd, path)
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) > MAX_SCRIPT:
+            return None
+        with open(path, "rb") as f:
+            head = f.read(200)
+    except OSError:
+        return None
+    if b"\0" in head:
+        return None
+    if by_shell:
+        return path
+    first = head.split(b"\n", 1)[0]
+    if first.startswith(b"#!"):
+        return path if re.search(rb"\b(?:sh|bash|zsh|dash|ksh)\b", first) else None
+    return path if os.path.splitext(path)[1] in ("", ".sh", ".bash", ".zsh", ".command") else None
+
+
+def run_scripts(command: str, cwd: str, _seen: set | None = None, _depth: int = 0) -> list[tuple[str, str]]:
+    """(path, text) of each shell script the command runs, and the scripts those run, two levels down."""
+    seen = set() if _seen is None else _seen
+    out = []
+    for prog, word, rest in _invocations(command):
+        path = _script_file(prog, word, rest, cwd)
+        if not path or os.path.realpath(path) in seen or len(seen) >= 20:
+            continue
+        seen.add(os.path.realpath(path))
+        try:
+            text = Path(path).read_text(errors="replace")
+        except OSError:
+            continue
+        text = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+        out.append((path, text))
+        if _depth < 2:
+            out += run_scripts(text, os.path.dirname(path) if _depth else cwd, seen, _depth + 1)
+    return out
+
+
 def check_command(scope: Scope, command: str, cwd: str) -> Verdict | None:
     plain = _plain(command)
-    if re.search(MANAGE_RX, plain):
+    try:
+        scripts = run_scripts(command, cwd)
+    except Exception:
+        scripts = []
+    if re.search(MANAGE_RX, plain) or any(re.search(MANAGE_RX, _plain(t)) for _, t in scripts):
         return Verdict(Rule(None, "no-command", "manage"), "Hard Decision blocked this: changing or removing rules, and "
                        "showing or changing vault values, is for the person only. You can run "
                        f"`{cli_name()} rule list`, `{cli_name()} vault list` and `{cli_name()} vault run -- <command>`.")
@@ -343,6 +529,19 @@ def check_command(scope: Scope, command: str, cwd: str) -> Verdict | None:
                 hit = None
             if hit:
                 return Verdict(r, _rule_message(r, "this command"))
+            for path, text in scripts:
+                try:
+                    if re.search(r.pattern, text) or re.search(r.pattern, _plain(text)):
+                        return Verdict(r, _rule_message(r, f"this command, because of what {os.path.basename(path)} runs"))
+                except re.error:
+                    break
+        elif r.kind == "no-tool":
+            banned = set(tool_names(r.pattern))
+            for where, text in [("", command)] + scripts:
+                hit = next((p for p in command_programs(text) if p in banned), None)
+                if hit:
+                    inside = f" (inside {os.path.basename(where)})" if where else ""
+                    return Verdict(r, _rule_message(r, f"this command, which runs `{hit}`{inside}"))
     m = _ENV_WORD.search(plain)
     while m:
         if vault.is_secret_env_name(m.group(0)):
@@ -454,6 +653,7 @@ def _rule_message(r: Rule, what: str) -> str:
 
 def describe(r: Rule) -> str:
     text = {"no-command": f"Shell commands matching /{r.pattern}/ are refused",
+            "no-tool": f"The program{'s' if ',' in r.pattern else ''} {r.pattern.replace(',', ', ')} cannot be run",
             "no-read": f"Files matching {r.pattern} cannot be read or changed",
             "no-edit": f"Files matching {r.pattern} cannot be changed",
             "must-pass": f"`{r.pattern}` must succeed before you finish a turn"}[r.kind]

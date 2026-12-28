@@ -836,6 +836,8 @@ docker compose logs app  # shows the setup token if you did not set one</code></
             try:
                 core.review_decision(self.db, a, did, action == "approve", note="Reviewed in bulk")
                 done += 1
+                if action == "approve":
+                    self._enforce(req, a, did)
             except core.LedgerError as e:
                 failed.append(f"#{did}: {e}")
         verb = "approved — agents will receive them" if action == "approve" else "rejected"
@@ -844,9 +846,19 @@ docker compose logs app  # shows the setup token if you did not set one</code></
             self.flash(req, "error", "Not changed: " + "; ".join(failed[:5]) + (" …" if len(failed) > 5 else ""))
         return redirect(back)
 
+    def _enforce(self, req, actor, did: int) -> None:
+        """A decision that rules out a program by name also becomes rules the hook checks."""
+        from .. import enforce, guard
+        added = enforce.after_approval(self.db, actor, did)
+        if added:
+            self.flash(req, "ok", f"Decision #{did} is now also checked by code: "
+                       + " ".join(guard.describe(r) for r in added) + " Remove a rule with: hard-decision rule rm ID")
+
     @route("POST", "/d/(?P<did>[0-9]+)/(?P<action>approve|reject)")
     def decision_review(self, req, did, action):
         core.review_decision(self.db, self.actor(req), int(did), action == "approve", note=req.form.get("note", ""))
+        if action == "approve":
+            self._enforce(req, self.actor(req), int(did))
         self.flash(req, "ok", f"Decision #{did} {'approved — agents will receive it' if action == 'approve' else 'rejected'}.")
         return redirect(self._back(req, f"/d/{did}"))
 
